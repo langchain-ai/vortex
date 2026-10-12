@@ -99,7 +99,10 @@ impl<Code: UnsignedPType> BytesDictBuilder<Code> {
         ) {
             HashTableEntry::Occupied(occupied) => Some(*occupied.get()),
             HashTableEntry::Vacant(vacant) => {
-                if self.views.len() >= self.max_dict_len {
+                // Admit the first entry even if it exceeds the budget, so the caller makes progress.
+                let is_first_entry = self.views.is_empty();
+
+                if !is_first_entry && self.views.len() >= self.max_dict_len {
                     return None;
                 }
 
@@ -115,7 +118,7 @@ impl<Code: UnsignedPType> BytesDictBuilder<Code> {
                     size_of::<BinaryView>() + val.len()
                 };
 
-                if self.dict_bytes() + additional_bytes > self.max_dict_bytes {
+                if !is_first_entry && self.dict_bytes() + additional_bytes > self.max_dict_bytes {
                     return None;
                 }
 
@@ -140,8 +143,9 @@ impl<Code: UnsignedPType> BytesDictBuilder<Code> {
             return Some(*code);
         }
 
-        if self.views.len() >= self.max_dict_len
-            || self.dict_bytes() + size_of::<BinaryView>() > self.max_dict_bytes
+        if !self.views.is_empty()
+            && (self.views.len() >= self.max_dict_len
+                || self.dict_bytes() + size_of::<BinaryView>() > self.max_dict_bytes)
         {
             return None;
         }
