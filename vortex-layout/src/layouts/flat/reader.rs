@@ -53,6 +53,13 @@ const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 ///
 /// Reduce rules have already run when `apply_bound` returns, so a reference that a rule pushed
 /// into the encoding no longer holds `flat_array` and is not counted.
+///
+/// The count only decides whether the caller decodes the array before it evaluates the predicate,
+/// so a miscount costs time and never changes a filter's result. Naming `IsNull` and `IsNotNull`
+/// by hand is deliberately conservative: a validity-only function missing from that list is
+/// counted, which at worst decodes the array once where nothing would have decoded it. A function
+/// whose registered kernel declines an operator is not counted, which leaves that predicate
+/// decoding once per reference as before.
 fn count_decoding_references(
     predicate_array: &ArrayRef,
     flat_array: &ArrayRef,
@@ -207,8 +214,9 @@ impl LayoutReader for FlatReader {
 
             let array_mask = if decoding_reference_count > 1 {
                 // Decode the array once here instead of once per reference. A sparse mask is
-                // applied before decoding, so an encoding that can filter itself decodes only the
-                // selected rows.
+                // applied before decoding, so the predicate runs on the selected rows only. An
+                // encoding with a filter kernel also decodes only those rows. One without, such
+                // as Zstd, still decodes the whole row range and then filters it.
                 if mask_density < EXPR_EVAL_THRESHOLD {
                     let selected_array = array
                         .filter(mask.clone())?
@@ -321,15 +329,20 @@ mod test {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::expr::Expression;
+    use vortex_array::expr::and;
+    use vortex_array::expr::between;
     use vortex_array::expr::eq;
     use vortex_array::expr::gt;
     use vortex_array::expr::is_not_null;
     use vortex_array::expr::is_null;
     use vortex_array::expr::like;
     use vortex_array::expr::lit;
+    use vortex_array::expr::lt;
     use vortex_array::expr::or;
     use vortex_array::expr::root;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::fns::between::BetweenOptions;
+    use vortex_array::scalar_fn::fns::between::StrictComparison;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -467,7 +480,7 @@ mod test {
         })
     }
 
-    const PATH_COUNT: usize = 64;
+    const ROW_COUNT: usize = 64;
 
     /// The encoding of the string array that a test stores in its flat layout.
     #[derive(Clone, Copy, Debug)]
@@ -478,7 +491,7 @@ mod test {
         Constant,
     }
 
-    fn string_session() -> VortexSession {
+    fn session_with_fsst_and_zstd() -> VortexSession {
         let session = new_session();
         vortex_fsst::initialize(&session);
         vortex_zstd::initialize(&session);
@@ -488,7 +501,7 @@ mod test {
     /// Paths under four roots: a null every seventh row, a bare root every third row, and a
     /// child of the root otherwise.
     fn paths() -> Vec<Option<String>> {
-        (0..PATH_COUNT)
+        (0..ROW_COUNT)
             .map(|row| match (row % 7, row % 3) {
                 (3, _) => None,
                 (_, 0) => Some(format!("root-{}", row % 4)),
@@ -508,7 +521,7 @@ mod test {
                 let compressor = fsst_train_compressor(&paths, &mut ctx)?;
                 fsst_compress(&paths, &compressor, &mut ctx)?.into_array()
             }
-            StringEncoding::Constant => ConstantArray::new("root-1", PATH_COUNT).into_array(),
+            StringEncoding::Constant => ConstantArray::new("root-1", ROW_COUNT).into_array(),
         })
     }
 
@@ -524,11 +537,87 @@ mod test {
         path.is_none_or(|path| path == "root-1" || path.starts_with("root-1."))
     }
 
+    const INCLUSIVE_BOUNDS: BetweenOptions = BetweenOptions {
+        lower_strict: StrictComparison::NonStrict,
+        upper_strict: StrictComparison::NonStrict,
+    };
+
+    /// Selects one bare root and a range of children under each of two other roots. FSST has a
+    /// kernel for the comparison and none for `between`.
+    fn root_or_child_ranges_predicate() -> Expression {
+        or(
+            eq(root(), lit("root-1")),
+            or(
+                between(
+                    root(),
+                    lit("root-2.child-1"),
+                    lit("root-2.child-3"),
+                    INCLUSIVE_BOUNDS,
+                ),
+                between(
+                    root(),
+                    lit("root-3.child-1"),
+                    lit("root-3.child-3"),
+                    INCLUSIVE_BOUNDS,
+                ),
+            ),
+        )
+    }
+
+    fn is_root_or_in_child_ranges(path: Option<&str>) -> bool {
+        path.is_some_and(|path| {
+            path == "root-1"
+                || ("root-2.child-1"..="root-2.child-3").contains(&path)
+                || ("root-3.child-1"..="root-3.child-3").contains(&path)
+        })
+    }
+
+    /// Integers that cycle through `0..16`, with a null every seventh row.
+    fn integers() -> Vec<Option<i64>> {
+        (0..ROW_COUNT)
+            .map(|row| (row % 7 != 3).then_some((row % 16) as i64))
+            .collect()
+    }
+
+    fn zstd_encode_integers(session: &VortexSession) -> VortexResult<ArrayRef> {
+        let mut ctx = session.create_execution_ctx();
+        let integers = PrimitiveArray::from_option_iter(integers());
+        Ok(Zstd::from_primitive(&integers, 3, 0, &mut ctx)?.into_array())
+    }
+
+    /// Selects the integers strictly between 5 and 10.
+    fn integer_range_predicate() -> Expression {
+        and(gt(root(), lit(5i64)), lt(root(), lit(10i64)))
+    }
+
+    fn is_in_integer_range(integer: Option<i64>) -> bool {
+        integer.is_some_and(|integer| 5 < integer && integer < 10)
+    }
+
+    fn bind_and_count_decoding_references(
+        predicate: Expression,
+        flat_array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<usize> {
+        let predicate_array = flat_array
+            .clone()
+            .apply_bound(&predicate.bind(flat_array.dtype())?)?;
+        Ok(count_decoding_references(
+            &predicate_array,
+            flat_array,
+            &session.kernels(),
+        ))
+    }
+
     #[rstest]
     #[case::zstd_comparison_and_like(StringEncoding::Zstd, null_or_subtree_predicate(), 2)]
     #[case::zstd_single_comparison(StringEncoding::Zstd, eq(root(), lit("root-1")), 1)]
     #[case::zstd_validity_only(StringEncoding::Zstd, or(is_null(root()), is_not_null(root())), 0)]
     #[case::fsst_comparison_and_like(StringEncoding::Fsst, null_or_subtree_predicate(), 0)]
+    // Only the two `between` references count, and two are enough for the reader to decode the
+    // array up front. The comparison then runs on decoded strings too: it gives up its FSST
+    // kernel so that the array is decompressed once instead of twice.
+    #[case::fsst_comparison_and_betweens(StringEncoding::Fsst, root_or_child_ranges_predicate(), 2)]
     #[case::constant_comparison_and_like(StringEncoding::Constant, null_or_subtree_predicate(), 0)]
     #[case::var_bin_view_comparison_and_like(
         StringEncoding::VarBinView,
@@ -540,62 +629,127 @@ mod test {
         #[case] predicate: Expression,
         #[case] expected_decoding_reference_count: usize,
     ) -> VortexResult<()> {
-        let session = string_session();
+        let session = session_with_fsst_and_zstd();
         let flat_array = encode_paths(encoding, &session)?;
-        let predicate_array = flat_array
-            .clone()
-            .apply_bound(&predicate.bind(flat_array.dtype())?)?;
 
         assert_eq!(
-            count_decoding_references(&predicate_array, &flat_array, &session.kernels()),
+            bind_and_count_decoding_references(predicate, &flat_array, &session)?,
             expected_decoding_reference_count
         );
         Ok(())
     }
 
-    #[rstest]
-    fn flat_filter_matches_decoded_strings(
-        #[values(StringEncoding::VarBinView, StringEncoding::Zstd, StringEncoding::Fsst)]
-        encoding: StringEncoding,
-        #[values(0..PATH_COUNT, 5..50)] row_range: Range<usize>,
-        // Every row is above `EXPR_EVAL_THRESHOLD` and every eighth row is below it. A stride of
-        // `PATH_COUNT` selects row 0 alone, which the shorter row range leaves out.
-        #[values(1, 8, PATH_COUNT)] selected_row_stride: usize,
-    ) -> VortexResult<()> {
+    /// Zstd has no comparison kernel, so both bounds of a range decode a Zstd-encoded integer
+    /// array. A scan splits a top-level conjunction into separate filters, so a range reaches a
+    /// flat reader as one predicate only inside a larger term, such as a disjunction of ranges.
+    #[test]
+    fn flat_filter_counts_decoding_references_to_zstd_integers() -> VortexResult<()> {
+        let session = session_with_fsst_and_zstd();
+        let flat_array = zstd_encode_integers(&session)?;
+
+        assert_eq!(
+            bind_and_count_decoding_references(integer_range_predicate(), &flat_array, &session)?,
+            2
+        );
+        Ok(())
+    }
+
+    /// Stores the array that `encode_array` returns as one flat layout, then filters `row_range`
+    /// of it by `predicate`, starting from a selection of every `selected_row_stride`th row.
+    fn filter_flat_layout(
+        encode_array: impl FnOnce(&VortexSession) -> VortexResult<ArrayRef>,
+        predicate: Expression,
+        row_range: Range<usize>,
+        selected_row_stride: usize,
+    ) -> VortexResult<Mask> {
         block_on(|handle| async move {
-            let session = string_session().with_handle(handle);
+            let session = session_with_fsst_and_zstd().with_handle(handle);
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
             let layout = FlatLayoutStrategy::default()
                 .write_stream(
                     ArrayContext::empty().into(),
                     Arc::<TestSegments>::clone(&segments),
-                    encode_paths(encoding, &session)?
-                        .to_array_stream()
-                        .sequenced(ptr),
+                    encode_array(&session)?.to_array_stream().sequenced(ptr),
                     eof,
                     &session,
                 )
                 .await?;
             let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
-            let predicate = null_or_subtree_predicate().bind(reader.dtype())?;
+            let predicate = predicate.bind(reader.dtype())?;
             let selected_rows =
                 Mask::from_iter(row_range.clone().map(|row| row % selected_row_stride == 0));
 
-            let matching_rows = reader
+            reader
                 .filter_evaluation(
                     &(row_range.start as u64..row_range.end as u64),
                     &predicate,
-                    MaskFuture::ready(selected_rows.clone()),
+                    MaskFuture::ready(selected_rows),
                 )?
-                .await?;
-
-            let paths = paths();
-            let expected_matching_rows = Mask::from_iter(row_range.map(|row| {
-                row % selected_row_stride == 0 && is_null_or_in_subtree(paths[row].as_deref())
-            }));
-            assert_eq!(matching_rows, expected_matching_rows);
-            Ok(())
+                .await
         })
+    }
+
+    /// The rows that `filter_flat_layout` keeps when `matches_predicate` holds for a row's value.
+    fn expected_matching_rows(
+        row_range: Range<usize>,
+        selected_row_stride: usize,
+        matches_predicate: impl Fn(usize) -> bool,
+    ) -> Mask {
+        Mask::from_iter(
+            row_range.map(|row| row % selected_row_stride == 0 && matches_predicate(row)),
+        )
+    }
+
+    #[rstest]
+    #[case::null_or_subtree(null_or_subtree_predicate(), is_null_or_in_subtree)]
+    #[case::root_or_child_ranges(root_or_child_ranges_predicate(), is_root_or_in_child_ranges)]
+    fn flat_filter_matches_decoded_strings(
+        #[case] predicate: Expression,
+        #[case] matches_predicate: fn(Option<&str>) -> bool,
+        #[values(StringEncoding::VarBinView, StringEncoding::Zstd, StringEncoding::Fsst)]
+        encoding: StringEncoding,
+        #[values(0..ROW_COUNT, 5..50)] row_range: Range<usize>,
+        // Every row is above `EXPR_EVAL_THRESHOLD` and every eighth row is below it. A stride of
+        // `ROW_COUNT` selects row 0 alone, which the shorter row range leaves out.
+        #[values(1, 8, ROW_COUNT)] selected_row_stride: usize,
+    ) -> VortexResult<()> {
+        let matching_rows = filter_flat_layout(
+            |session| encode_paths(encoding, session),
+            predicate,
+            row_range.clone(),
+            selected_row_stride,
+        )?;
+
+        let paths = paths();
+        assert_eq!(
+            matching_rows,
+            expected_matching_rows(row_range, selected_row_stride, |row| {
+                matches_predicate(paths[row].as_deref())
+            })
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn flat_filter_matches_decoded_integers(
+        #[values(0..ROW_COUNT, 5..50)] row_range: Range<usize>,
+        #[values(1, 8, ROW_COUNT)] selected_row_stride: usize,
+    ) -> VortexResult<()> {
+        let matching_rows = filter_flat_layout(
+            zstd_encode_integers,
+            integer_range_predicate(),
+            row_range.clone(),
+            selected_row_stride,
+        )?;
+
+        let integers = integers();
+        assert_eq!(
+            matching_rows,
+            expected_matching_rows(row_range, selected_row_stride, |row| {
+                is_in_integer_range(integers[row])
+            })
+        );
+        Ok(())
     }
 }
