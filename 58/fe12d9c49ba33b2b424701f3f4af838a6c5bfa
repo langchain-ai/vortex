@@ -1,0 +1,24 @@
+vortex-layout/src/layouts/flat/reader.rs
+  s_acfaef0e14cae8::t_f0caf731776c52 332-333,340,344-345
+  s_acfaef0e14cae8::t_6d5a30c96d5a01 632,636,642-664,666,673,679,683,687,689,692-754
+  s_acfaef0e14cae8::t_43a7c13d500cf6 56-62
+  s_acfaef0e14cae8::t_982a7f82aaf3d2 504,540-611,617-620
+  s_acfaef0e14cae8::t_383b26541a3143 217-219
+  s_acfaef0e14cae8::t_321bf319b56037 483,494,524
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "58fe12d9c49ba33b2b424701f3f4af838a6c5bfa",
+  "prompts": {},
+  "sessions": {
+    "s_acfaef0e14cae8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "799a82b5-cacc-4745-b7d7-fdde2dc60d6c",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Anirvin Vaddiyar <anirvinv@gmail.com>"
+    }
+  }
+}
