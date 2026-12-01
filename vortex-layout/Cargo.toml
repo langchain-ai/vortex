@@ -79,7 +79,10 @@ vortex-array = { path = "../vortex-array", features = ["_test-harness"] }
 vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
+vortex-fsst = { workspace = true }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-layout = { path = ".", features = ["_test-harness"] }
+vortex-zstd = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]
@@ -89,6 +92,10 @@ tokio = ["dep:tokio", "vortex-error/tokio"]
 # Disable this to supply your own instead, by depending on uuid from your own manifest with
 # one of `js`, `rng-getrandom` (plus a getrandom backend), or `rng-rand` enabled.
 wasm-bindgen = ["dep:uuid"]
+
+[[bench]]
+name = "flat_filter"
+harness = false
 
 [[bench]]
 name = "zone_map_prune"
