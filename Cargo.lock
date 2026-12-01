@@ -10358,7 +10358,9 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-flatbuffers",
+ "vortex-fsst",
  "vortex-io",
+ "vortex-layout",
  "vortex-mask",
  "vortex-metrics",
  "vortex-runend",
@@ -10366,6 +10368,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-utils",
+ "vortex-zstd",
 ]
 
 [[package]]
