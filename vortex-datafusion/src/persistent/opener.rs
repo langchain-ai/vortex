@@ -128,6 +128,9 @@ pub(crate) struct VortexOpener {
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
     pub scan_concurrency: Option<usize>,
+    /// The most row splits each file scan converts to Arrow ahead of its consumer. Zero means
+    /// no cap.
+    pub scan_max_decoded_splits: Option<usize>,
     pub scan_v2: bool,
 }
 
@@ -163,6 +166,7 @@ impl FileOpener for VortexOpener {
         let file_schemas = Arc::clone(&self.file_schemas);
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
+        let scan_max_decoded_splits = self.scan_max_decoded_splits.filter(|&max| max > 0);
         let scan_v2 = self.scan_v2;
 
         let expr_converter = Arc::clone(&self.expression_converter);
@@ -469,6 +473,9 @@ impl FileOpener for VortexOpener {
                 if let Some(concurrency) = scan_concurrency {
                     builder = builder.with_concurrency(concurrency);
                 }
+                if let Some(max_decoded_splits) = scan_max_decoded_splits {
+                    builder = builder.with_max_decoded_splits(max_decoded_splits);
+                }
                 builder.map(map_batch).into_stream()
             } else {
                 // Share V1 layout readers across partitions of the file.
@@ -531,6 +538,9 @@ impl FileOpener for VortexOpener {
                 // V1 requires positive concurrency; V2 also accepts zero.
                 if let Some(concurrency) = scan_concurrency.filter(|&concurrency| concurrency > 0) {
                     scan_builder = scan_builder.with_concurrency(concurrency);
+                }
+                if let Some(max_decoded_splits) = scan_max_decoded_splits {
+                    scan_builder = scan_builder.with_max_decoded_splits(max_decoded_splits);
                 }
                 if let Some(bytes) = byte_range
                     && (bytes.start != 0 || bytes.end != file.object_meta.size)
@@ -1136,6 +1146,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         }
     }
@@ -1545,6 +1556,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         };
 
@@ -1636,6 +1648,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         };
 
@@ -1818,6 +1831,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         };
 
@@ -1882,6 +1896,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         }
     }
@@ -2097,6 +2112,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
             scan_v2: false,
         };
 
