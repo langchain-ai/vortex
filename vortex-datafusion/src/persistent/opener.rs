@@ -107,6 +107,9 @@ pub(crate) struct VortexOpener {
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
     pub scan_concurrency: Option<usize>,
+    /// The most row splits each file scan converts to Arrow ahead of its consumer. Zero means
+    /// no cap.
+    pub scan_max_decoded_splits: Option<usize>,
 }
 
 impl FileOpener for VortexOpener {
@@ -139,6 +142,7 @@ impl FileOpener for VortexOpener {
         let natural_splits = Arc::clone(&self.natural_splits);
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
+        let scan_max_decoded_splits = self.scan_max_decoded_splits.filter(|&max| max > 0);
 
         let expr_convertor = Arc::clone(&self.expression_convertor);
         let projection_pushdown = self.projection_pushdown;
@@ -425,6 +429,9 @@ impl FileOpener for VortexOpener {
 
             if let Some(concurrency) = scan_concurrency {
                 scan_builder = scan_builder.with_concurrency(concurrency);
+            }
+            if let Some(max_decoded_splits) = scan_max_decoded_splits {
+                scan_builder = scan_builder.with_max_decoded_splits(max_decoded_splits);
             }
 
             // Set before the byte-range translation below, which computes natural splits for
@@ -896,6 +903,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         }
     }
 
@@ -1228,6 +1236,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1316,6 +1325,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         };
 
         let stream = opener.open(file)?.await?;
@@ -1474,6 +1484,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -1535,6 +1546,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         }
     }
 
@@ -1743,6 +1755,7 @@ mod tests {
             layout_reader_resolver: None,
             projection_pushdown: false,
             scan_concurrency: None,
+            scan_max_decoded_splits: None,
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);
