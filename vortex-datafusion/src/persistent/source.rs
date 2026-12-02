@@ -322,6 +322,15 @@ impl VortexSource {
         self
     }
 
+    /// Caps the row splits each file scan converts to Arrow ahead of this source's consumer.
+    ///
+    /// Splits are still read ahead at the scan concurrency; see
+    /// [`VortexTableOptions::scan_max_decoded_splits`](crate::VortexTableOptions::scan_max_decoded_splits).
+    pub fn with_scan_max_decoded_splits(mut self, scan_max_decoded_splits: usize) -> Self {
+        self.options.scan_max_decoded_splits = Some(scan_max_decoded_splits);
+        self
+    }
+
     /// Returns the effective table options for this source.
     pub fn options(&self) -> &VortexTableOptions {
         &self.options
@@ -374,6 +383,7 @@ impl VortexSource {
             layout_reader_resolver: self.layout_reader_resolver.clone(),
             projection_pushdown: self.options.projection_pushdown,
             scan_concurrency: self.options.scan_concurrency,
+            scan_max_decoded_splits: self.options.scan_max_decoded_splits,
         };
 
         Ok(opener)
