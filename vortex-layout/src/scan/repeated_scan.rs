@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::cmp;
+use std::future::Future;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
 
 use futures::Stream;
+use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
+use futures::stream;
+use futures::stream::BoxStream;
 use itertools::Either;
 use itertools::Itertools;
 use vortex_array::ArrayRef;
@@ -20,6 +25,7 @@ use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::Handle;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
@@ -49,6 +55,8 @@ pub struct RepeatedScan<A: 'static + Send> {
     splits: Splits,
     /// The number of splits to make progress on concurrently **per-thread**.
     concurrency: usize,
+    /// The most splits whose map function runs ahead of the consumer, if capped.
+    max_decoded_splits: Option<usize>,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
     map_fn: Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>,
     /// Maximal number of rows to read (after filtering)
@@ -113,16 +121,36 @@ impl<A: 'static + Send> RepeatedScan<A> {
             selection,
             splits,
             concurrency,
+            max_decoded_splits: None,
             map_fn,
             limit,
             dtype,
         }
     }
 
+    /// Caps the splits whose map function runs ahead of the consumer.
+    ///
+    /// See [`ScanBuilder::with_max_decoded_splits`](crate::scan::scan_builder::ScanBuilder::with_max_decoded_splits).
+    pub fn with_max_decoded_splits(mut self, max_decoded_splits: Option<usize>) -> Self {
+        assert!(max_decoded_splits.is_none_or(|max| max > 0));
+        self.max_decoded_splits = max_decoded_splits;
+        self
+    }
+
     pub fn execute(
         &self,
         row_range: Option<Range<u64>>,
     ) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<A>>>>> {
+        self.split_tasks(row_range, Arc::clone(&self.map_fn))
+    }
+
+    /// Builds one task per split. Each task reads, filters and projects its split, then
+    /// applies `mapper`.
+    fn split_tasks<B: 'static + Send>(
+        &self,
+        row_range: Option<Range<u64>>,
+        mapper: MapFn<B>,
+    ) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<B>>>>> {
         let selection_range: Option<Range<u64>> = match &self.selection {
             Selection::IncludeByIndex(buf) if !buf.is_empty() => {
                 Some(buf[0]..buf[buf.len() - 1] + 1)
@@ -177,7 +205,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             filter: self.filter.clone().map(|f| Arc::new(FilterExpr::new(f))),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
-            mapper: Arc::clone(&self.map_fn),
+            mapper,
         });
 
         for range in ranges {
@@ -199,21 +227,104 @@ impl<A: 'static + Send> RepeatedScan<A> {
         &self,
         row_range: Option<Range<u64>>,
     ) -> VortexResult<impl Stream<Item = VortexResult<A>> + Send + 'static + use<A>> {
-        use futures::StreamExt;
-        let num_workers = get_available_parallelism().unwrap_or(1);
-        let concurrency = self.concurrency * num_workers;
-        let handle = self.session.handle();
+        Ok(self
+            .prepare_tasks(row_range)?
+            .into_stream(self.session.handle()))
+    }
 
-        let stream =
-            futures::stream::iter(self.execute(row_range)?).map(move |task| handle.spawn(task));
-
-        let stream = if self.ordered {
-            stream.buffered(concurrency).boxed()
-        } else {
-            stream.buffer_unordered(concurrency).boxed()
+    /// Builds the scan's split tasks, ready to stream with [`SplitTasks::into_stream`].
+    pub(crate) fn prepare_tasks(
+        &self,
+        row_range: Option<Range<u64>>,
+    ) -> VortexResult<SplitTasks<A>> {
+        let concurrency = self.concurrency * get_available_parallelism().unwrap_or(1);
+        let tasks = match self.max_decoded_splits {
+            Some(max_decoded_splits) if max_decoded_splits < concurrency => {
+                SplitTaskKind::Deferred {
+                    tasks: self.split_tasks(row_range, Arc::new(Ok))?,
+                    map_fn: Arc::clone(&self.map_fn),
+                    max_decoded_splits,
+                }
+            }
+            _ => SplitTaskKind::Mapped(self.split_tasks(row_range, Arc::clone(&self.map_fn))?),
         };
+        Ok(SplitTasks {
+            tasks,
+            ordered: self.ordered,
+            concurrency,
+        })
+    }
+}
 
-        Ok(stream.filter_map(|chunk| async move { chunk.transpose() }))
+/// A function applied to each projected split array.
+type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
+
+/// The split tasks of a prepared scan.
+pub(crate) struct SplitTasks<A> {
+    tasks: SplitTaskKind<A>,
+    ordered: bool,
+    /// The number of split tasks that run at once.
+    concurrency: usize,
+}
+
+enum SplitTaskKind<A> {
+    /// Each task maps its own split as soon as it is read.
+    Mapped(Vec<BoxFuture<'static, VortexResult<Option<A>>>>),
+    /// Tasks read splits ahead of the consumer, but `map_fn` runs on at most
+    /// `max_decoded_splits` of them ahead of it.
+    Deferred {
+        tasks: Vec<BoxFuture<'static, VortexResult<Option<ArrayRef>>>>,
+        map_fn: MapFn<A>,
+        max_decoded_splits: usize,
+    },
+}
+
+impl<A: 'static + Send> SplitTasks<A> {
+    /// Spawns the tasks on `handle` as the stream pulls them, `concurrency` at a time.
+    pub(crate) fn into_stream(self, handle: Handle) -> BoxStream<'static, VortexResult<A>> {
+        let Self {
+            tasks,
+            ordered,
+            concurrency,
+        } = self;
+        match tasks {
+            SplitTaskKind::Mapped(tasks) => {
+                let tasks = stream::iter(tasks).map(move |task| handle.spawn(task));
+                buffer(tasks, ordered, concurrency)
+                    .filter_map(|split| future::ready(split.transpose()))
+                    .boxed()
+            }
+            SplitTaskKind::Deferred {
+                tasks,
+                map_fn,
+                max_decoded_splits,
+            } => {
+                let spawner = handle.clone();
+                let tasks = stream::iter(tasks).map(move |task| spawner.spawn(task));
+                // A split's encoded arrays are much smaller than its mapped output, such as
+                // Arrow batches, so reads keep their full concurrency.
+                let mapped = buffer(tasks, ordered, concurrency)
+                    .filter_map(|split| future::ready(split.transpose()))
+                    .map(move |array| {
+                        let map_fn = Arc::clone(&map_fn);
+                        handle.spawn_cpu(move || map_fn(array?))
+                    });
+                buffer(mapped, ordered, max_decoded_splits).boxed()
+            }
+        }
+    }
+}
+
+/// Run up to `concurrency` futures of `tasks` at once, in order when `ordered` is set.
+fn buffer<T: 'static + Send>(
+    tasks: impl Stream<Item = impl Future<Output = T> + Send + 'static> + Send + 'static,
+    ordered: bool,
+    concurrency: usize,
+) -> BoxStream<'static, T> {
+    if ordered {
+        tasks.buffered(concurrency).boxed()
+    } else {
+        tasks.buffer_unordered(concurrency).boxed()
     }
 }
 
