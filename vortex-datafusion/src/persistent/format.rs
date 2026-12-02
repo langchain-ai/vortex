@@ -239,6 +239,18 @@ extensions_options! {
         /// with `SET vortex.scan_concurrency = <n>`, or per table with
         /// `OPTIONS(scan_concurrency '<n>')`.
         pub scan_concurrency: Option<usize>, default = None
+        /// The most row splits each file scan converts to Arrow ahead of its consumer.
+        ///
+        /// A file scan reads `scan_concurrency` splits per thread at once, and by default
+        /// converts each to an Arrow batch as soon as it is read, so a consumer that reads
+        /// many files at once and slowly, such as a sort-preserving merge, holds whole files
+        /// of decoded batches. With a cap, splits are still read ahead, but only this many are
+        /// decoded ahead of the consumer.
+        ///
+        /// Leave as `None` (or 0) for no cap. Override per session with
+        /// `SET vortex.scan_max_decoded_splits = <n>`, or per table with
+        /// `OPTIONS(scan_max_decoded_splits '<n>')`.
+        pub scan_max_decoded_splits: Option<usize>, default = None
     }
 }
 
@@ -1128,6 +1140,7 @@ mod tests {
             projection_pushdown: true,
             predicate_pushdown: false,
             scan_concurrency: Some(3),
+            scan_max_decoded_splits: Some(2),
             ..Default::default()
         };
         let format = VortexFormat::new_with_options(VortexSession::default(), opts.clone());
@@ -1144,6 +1157,10 @@ mod tests {
         );
         assert_eq!(source.options().predicate_pushdown, opts.predicate_pushdown);
         assert_eq!(source.options().scan_concurrency, opts.scan_concurrency);
+        assert_eq!(
+            source.options().scan_max_decoded_splits,
+            opts.scan_max_decoded_splits
+        );
         assert_eq!(source.options().scan_v2, opts.scan_v2);
         Ok(())
     }
