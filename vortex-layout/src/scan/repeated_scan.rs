@@ -29,6 +29,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::Handle;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::row_mask::RowMask;
 use vortex_scan::selection::Selection;
@@ -63,6 +64,8 @@ pub struct RepeatedScan<A> {
     splits: Splits,
     /// The number of splits to make progress on concurrently **per-thread**.
     concurrency: usize,
+    /// The most splits whose map function runs ahead of the consumer, if capped.
+    max_decoded_splits: Option<usize>,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
     map_fn: MapFn<A>,
     /// Maximal number of rows to read (after filtering).
@@ -137,6 +140,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         selection: Selection,
         splits: Splits,
         concurrency: usize,
+        max_decoded_splits: Option<usize>,
         map_fn: MapFn<A>,
         limit: Option<ScanLimit>,
         dtype: DType,
@@ -151,6 +155,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             selection,
             splits,
             concurrency,
+            max_decoded_splits,
             map_fn,
             limit,
             dtype,
@@ -241,6 +246,12 @@ impl<A: 'static + Send> RepeatedScan<A> {
         row_range: Option<Range<u64>>,
     ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
         let concurrency = self.concurrency * get_available_parallelism().unwrap_or(1);
+        // Encoded split arrays are much smaller than their mapped output, such as Arrow
+        // batches, so splits are read ahead at full concurrency while the map function runs
+        // on at most `max_decoded_splits` of them ahead of the consumer.
+        let max_decoded_splits = self
+            .max_decoded_splits
+            .filter(|&max_decoded_splits| max_decoded_splits < concurrency);
         let handle = self.session.handle();
         let ordered = self.ordered;
         let ctx = self.task_context();
@@ -278,15 +289,16 @@ impl<A: 'static + Send> RepeatedScan<A> {
                             }
                         })
                     });
-                let map_fn = Arc::clone(map_fn);
                 let arrays = buffer(tasks, ordered, concurrency)
                     .filter_map(|array| future::ready(array.transpose()))
                     .boxed();
-                let mapped = limit_rows(arrays, limit).map(move |array| {
-                    let map_fn = Arc::clone(&map_fn);
-                    handle.spawn_cpu(move || map_fn(array?))
-                });
-                buffer(mapped, ordered, concurrency)
+                map_arrays(
+                    limit_rows(arrays, limit),
+                    Arc::clone(map_fn),
+                    handle,
+                    ordered,
+                    max_decoded_splits.unwrap_or(concurrency),
+                )
             }
             limit => {
                 // Build eagerly to register I/O up front. Without a filter, selected row counts
@@ -302,15 +314,40 @@ impl<A: 'static + Send> RepeatedScan<A> {
                     } else {
                         split_exec(&ctx, row_mask)?
                     };
-                    tasks.push(map_split(task, map_fn));
+                    tasks.push(task);
                 }
-                buffer(
-                    stream::iter(tasks).map(move |task| handle.spawn(task)),
-                    ordered,
-                    concurrency,
-                )
-                .filter_map(|array| future::ready(array.transpose()))
-                .boxed()
+                match max_decoded_splits {
+                    Some(max_decoded_splits) => {
+                        let spawner = handle.clone();
+                        let arrays = buffer(
+                            stream::iter(tasks).map(move |task| spawner.spawn(task)),
+                            ordered,
+                            concurrency,
+                        )
+                        .filter_map(|array| future::ready(array.transpose()))
+                        .boxed();
+                        map_arrays(
+                            arrays,
+                            Arc::clone(map_fn),
+                            handle,
+                            ordered,
+                            max_decoded_splits,
+                        )
+                    }
+                    None => {
+                        let tasks: Vec<_> = tasks
+                            .into_iter()
+                            .map(|task| map_split(task, map_fn))
+                            .collect();
+                        buffer(
+                            stream::iter(tasks).map(move |task| handle.spawn(task)),
+                            ordered,
+                            concurrency,
+                        )
+                        .filter_map(|array| future::ready(array.transpose()))
+                        .boxed()
+                    }
+                }
             }
         };
 
@@ -326,6 +363,22 @@ fn map_split<A: 'static + Send>(
     let map_fn = Arc::clone(map_fn);
     task.map(move |array| array?.map(|array| map_fn(array)).transpose())
         .boxed()
+}
+
+/// Apply `map_fn` to each array on a CPU task, at most `concurrency` arrays ahead of the
+/// consumer.
+fn map_arrays<A: 'static + Send>(
+    arrays: BoxStream<'static, VortexResult<ArrayRef>>,
+    map_fn: MapFn<A>,
+    handle: Handle,
+    ordered: bool,
+    concurrency: usize,
+) -> BoxStream<'static, VortexResult<A>> {
+    let mapped = arrays.map(move |array| {
+        let map_fn = Arc::clone(&map_fn);
+        handle.spawn_cpu(move || map_fn(array?))
+    });
+    buffer(mapped, ordered, concurrency)
 }
 
 /// Trim arrays to the budget and drop upstream work as soon as it is exhausted.

@@ -141,6 +141,7 @@ pub struct ScanBuilder<A = ArrayRef> {
     row_range: Option<Range<u64>>,
     selection: Selection,
     concurrency: usize,
+    max_decoded_splits: Option<usize>,
     map_fn: Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>,
     row_offset: u64,
 }
@@ -157,6 +158,7 @@ impl ScanBuilder<ArrayRef> {
             row_range: None,
             selection: Selection::default(),
             concurrency: 4,
+            max_decoded_splits: None,
             map_fn: Arc::new(Ok),
             row_offset: 0,
         }
@@ -233,6 +235,17 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self
     }
 
+    /// Caps the batches whose map function runs ahead of the consumer.
+    ///
+    /// Splits are still read and projected at the scan concurrency, but yield their encoded
+    /// batches, and at most `max_decoded_splits` of those are mapped (in `vortex-datafusion`,
+    /// converted to Arrow) ahead of the consumer. Must be greater than zero.
+    pub fn with_max_decoded_splits(mut self, max_decoded_splits: usize) -> Self {
+        assert!(max_decoded_splits > 0);
+        self.max_decoded_splits = Some(max_decoded_splits);
+        self
+    }
+
     /// Maps each output batch on its split's task.
     pub fn map<B: 'static>(
         self,
@@ -248,6 +261,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             row_range: self.row_range,
             selection: self.selection,
             concurrency: self.concurrency,
+            max_decoded_splits: self.max_decoded_splits,
             row_offset: self.row_offset,
             map_fn: Arc::new(move |array| old_map_fn(array).and_then(&map_fn)),
         }
@@ -279,6 +293,7 @@ struct PreparedScan<A: 'static + Send> {
     map_fn: Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>,
     ordered: bool,
     concurrency: usize,
+    max_decoded_splits: Option<usize>,
 }
 
 impl<A: 'static + Send> PreparedScan<A> {
@@ -340,6 +355,7 @@ impl<A: 'static + Send> PreparedScan<A> {
             map_fn: builder.map_fn,
             ordered: builder.ordered,
             concurrency: builder.concurrency,
+            max_decoded_splits: builder.max_decoded_splits,
         })
     }
 
@@ -364,13 +380,43 @@ impl<A: 'static + Send> PreparedScan<A> {
     /// Runs every split as a task on the session's runtime and yields their mapped batches.
     ///
     /// Like the default executor, up to `concurrency` splits per thread run at once, and their
-    /// batches are yielded in row order when the scan is ordered.
+    /// batches are yielded in row order when the scan is ordered. With `max_decoded_splits`,
+    /// splits yield their encoded batches and the map function runs on at most that many of
+    /// them ahead of the consumer.
     fn execute_stream(self) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
         let concurrency = self.concurrency * get_available_parallelism().unwrap_or(1);
+        let map_fn = Arc::clone(&self.map_fn);
+        let Some(max_decoded_splits) = self
+            .max_decoded_splits
+            .filter(|&max_decoded_splits| max_decoded_splits < concurrency)
+        else {
+            return Ok(self.split_stream(concurrency, map_fn));
+        };
+        let handle = self.session.handle();
+        let ordered = self.ordered;
+        let mapped = self
+            .split_stream(concurrency, Arc::new(Ok))
+            .map(move |array| {
+                let map_fn = Arc::clone(&map_fn);
+                handle.spawn_cpu(move || map_fn(array?))
+            });
+        Ok(if ordered {
+            mapped.buffered(max_decoded_splits).boxed()
+        } else {
+            mapped.buffer_unordered(max_decoded_splits).boxed()
+        })
+    }
+
+    /// Runs every split as a task, `concurrency` at once, applying `map_fn` to each batch on
+    /// its split's task.
+    fn split_stream<B: 'static + Send>(
+        self,
+        concurrency: usize,
+        map_fn: Arc<dyn Fn(ArrayRef) -> VortexResult<B> + Send + Sync>,
+    ) -> BoxStream<'static, VortexResult<B>> {
         let handle = self.session.handle();
         let split_plans = self.split_plans();
         let io = self.io;
-        let map_fn = self.map_fn;
         if !self.ordered
             && split_plans.iter().any(|split| {
                 split.scope.rows.end - split.scope.rows.start > MAX_ROWS_PER_CHUNK as u64
@@ -384,7 +430,7 @@ impl<A: 'static + Send> PreparedScan<A> {
                     .filter_map(|result| std::future::ready(result.err().map(Err)));
                 stream::select(recv, errors)
             });
-            return Ok(streams.flatten_unordered(concurrency).boxed());
+            return streams.flatten_unordered(concurrency).boxed();
         }
         // Spawned as the buffer pulls them, so at most `concurrency` splits read at once.
         let tasks = stream::iter(split_plans).map(move |split| {
@@ -404,9 +450,9 @@ impl<A: 'static + Send> PreparedScan<A> {
         } else {
             tasks.buffer_unordered(concurrency).boxed()
         };
-        Ok(batches
+        batches
             .map_ok(|batches| stream::iter(batches.into_iter().map(Ok)))
             .try_flatten()
-            .boxed())
+            .boxed()
     }
 }

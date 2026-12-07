@@ -72,6 +72,8 @@ pub struct ScanBuilder<A> {
     natural_splits: Option<Arc<[u64]>>,
     /// The number of splits to make progress on concurrently **per-thread**.
     concurrency: usize,
+    /// The most splits whose map function runs ahead of the consumer, if capped.
+    max_decoded_splits: Option<usize>,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
     map_fn: Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>,
     metrics_registry: Option<Arc<dyn MetricsRegistry>>,
@@ -99,6 +101,7 @@ impl ScanBuilder<ArrayRef> {
             // We default to four tasks per worker thread, which allows for some I/O lookahead
             // without too much impact on work-stealing.
             concurrency: 4,
+            max_decoded_splits: None,
             map_fn: Arc::new(Ok),
             metrics_registry: None,
             limit: None,
@@ -233,6 +236,26 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self
     }
 
+    /// Returns the cap on splits mapped ahead of the consumer, if any.
+    pub fn max_decoded_splits(&self) -> Option<usize> {
+        self.max_decoded_splits
+    }
+
+    /// Caps the splits whose map function runs ahead of the consumer.
+    ///
+    /// [`with_concurrency`](Self::with_concurrency) splits per worker thread are read, filtered
+    /// and projected at once, and by default each also runs the map function (in
+    /// `vortex-datafusion`, the conversion to Arrow) as soon as it is read. The mapped output can
+    /// be far larger than the encoded arrays: a consumer that reads slowly, such as one input of
+    /// a merge, then holds a whole file's decoded batches. With this cap, splits are still read
+    /// ahead at full concurrency, but at most `max_decoded_splits` are mapped ahead of the
+    /// consumer. Must be greater than 0.
+    pub fn with_max_decoded_splits(mut self, max_decoded_splits: usize) -> Self {
+        assert!(max_decoded_splits > 0);
+        self.max_decoded_splits = Some(max_decoded_splits);
+        self
+    }
+
     /// Add or clear the metrics registry used by scan execution.
     pub fn with_some_metrics_registry(mut self, metrics: Option<Arc<dyn MetricsRegistry>>) -> Self {
         self.metrics_registry = metrics;
@@ -293,6 +316,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             split_by: self.split_by,
             natural_splits: self.natural_splits,
             concurrency: self.concurrency,
+            max_decoded_splits: self.max_decoded_splits,
             metrics_registry: self.metrics_registry,
             limit: self.limit,
             row_offset: self.row_offset,
@@ -357,6 +381,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.selection,
             splits,
             self.concurrency,
+            self.max_decoded_splits,
             self.map_fn,
             self.limit,
             dtype,
@@ -837,6 +862,39 @@ mod test {
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(values.as_ref(), [0, 1, 2, 3]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn max_decoded_splits_caps_mapped_splits_ahead_of_the_consumer() -> VortexResult<()> {
+        let reader = Arc::new(SplittingLayoutReader {
+            row_count: 8,
+            ..SplittingLayoutReader::new(Arc::new(AtomicUsize::new(0)))
+        });
+        let mapped = Arc::new(AtomicUsize::new(0));
+
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+
+        let counter = Arc::clone(&mapped);
+        let stream = ScanBuilder::new(session, reader)
+            .with_concurrency(4)
+            .with_max_decoded_splits(2)
+            .map(move |array| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(array)
+            })
+            .into_stream()?;
+        let mut taken = 0;
+        for chunk in runtime.block_on_stream(stream) {
+            chunk?;
+            taken += 1;
+            // The buffer refills to its capacity before yielding a split, so at most one
+            // split beyond the ones already taken has been decoded.
+            assert!(mapped.load(Ordering::SeqCst) <= taken + 1);
+        }
+        assert_eq!(taken, 8);
 
         Ok(())
     }
