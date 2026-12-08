@@ -2794,3 +2794,31 @@ async fn repro_8166_binary_gt_all_ff_max() -> VortexResult<()> {
     assert_eq!(result.len(), 1);
     Ok(())
 }
+
+/// A file's root layout builds its children lazily; `materialized_slot` must report a child
+/// only once `slot` has built it, and return that same child.
+#[tokio::test]
+async fn test_materialized_slot_tracks_lazily_built_children() -> VortexResult<()> {
+    let array =
+        StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3].into_array())])?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(ByteBuffer::from(buf))?;
+    let root = file.footer().layout();
+    // A non-nullable struct has no validity child in slot 0; its field is slot 1.
+    assert!(root.slot(0)?.is_none());
+    assert!(root.materialized_slot(0).is_none());
+    assert!(root.materialized_slot(1).is_none());
+
+    let built = root.slot(1)?.expect("the field slot is present");
+    let seen = root
+        .materialized_slot(1)
+        .expect("the field slot is materialized after slot()");
+    assert!(Arc::ptr_eq(&built, &seen));
+
+    Ok(())
+}

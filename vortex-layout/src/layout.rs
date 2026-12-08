@@ -157,6 +157,13 @@ impl<V: VTable> Layout<V> {
         }
     }
 
+    /// Returns the child in logical `slot` if it is already materialized, without materializing
+    /// it (see [`LayoutChildren::materialized_child`]). `None` if the slot is absent or the child
+    /// has not been built yet.
+    pub fn materialized_slot(&self, slot: usize) -> Option<LayoutRef> {
+        V::slot_to_child(self, slot).and_then(|idx| self.inner.children.materialized_child(idx))
+    }
+
     /// Returns the relationship of the child in logical `slot` to this layout, or `None` if the
     /// slot is absent.
     pub fn slot_type(&self, slot: usize) -> Option<LayoutChildType> {
@@ -250,6 +257,11 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Materializes the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot(&self, slot: usize) -> VortexResult<Option<LayoutRef>>;
 
+    /// Returns the child in logical `slot` if it is already materialized, without materializing
+    /// it (see [`LayoutChildren::materialized_child`]). `None` if the slot is absent or the child
+    /// has not been built yet.
+    fn dyn_materialized_slot(&self, slot: usize) -> Option<LayoutRef>;
+
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType>;
 
@@ -306,6 +318,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_slot(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
         Layout::slot(self, slot)
+    }
+
+    fn dyn_materialized_slot(&self, slot: usize) -> Option<LayoutRef> {
+        Layout::materialized_slot(self, slot)
     }
 
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
@@ -402,6 +418,12 @@ impl dyn DynLayout + '_ {
     /// Materializes the child in logical `slot`, or `None` if the slot is absent.
     pub fn slot(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
         self.dyn_slot(slot)
+    }
+
+    /// Returns the child in logical `slot` if it is already materialized, without materializing
+    /// it (see [`LayoutChildren::materialized_child`]).
+    pub fn materialized_slot(&self, slot: usize) -> Option<LayoutRef> {
+        self.dyn_materialized_slot(slot)
     }
 
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.

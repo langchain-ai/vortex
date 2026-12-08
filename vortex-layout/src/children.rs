@@ -45,6 +45,18 @@ pub trait LayoutChildren: 'static + Send + Sync {
     fn child_is_indivisible(&self, _idx: usize) -> bool {
         false
     }
+
+    /// Returns the child at `idx` if it is already materialized, without materializing it.
+    ///
+    /// A child is *materialized* once [`child`](Self::child) has built it from its serialized
+    /// form and it is retained by this adapter, so that later calls return the same layout and
+    /// its memory stays allocated for as long as the adapter does. In-memory children are always
+    /// materialized, so adapters that own their children should override this to return them.
+    /// Implementations that cannot answer without building the child return `None`, which is
+    /// also the answer for an index out of range.
+    fn materialized_child(&self, _idx: usize) -> Option<LayoutRef> {
+        None
+    }
 }
 
 impl Debug for dyn LayoutChildren {
@@ -74,6 +86,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
+    }
+
+    fn materialized_child(&self, idx: usize) -> Option<LayoutRef> {
+        self.as_ref().materialized_child(idx)
     }
 }
 
@@ -119,6 +135,10 @@ impl LayoutChildren for OwnedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
+    }
+
+    fn materialized_child(&self, idx: usize) -> Option<LayoutRef> {
+        self.0.get(idx).cloned()
     }
 }
 
@@ -307,5 +327,9 @@ impl LayoutChildren for ViewedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.indivisible.get(idx).copied().unwrap_or(false)
+    }
+
+    fn materialized_child(&self, idx: usize) -> Option<LayoutRef> {
+        self.cache.get(idx).and_then(|cell| cell.get().cloned())
     }
 }

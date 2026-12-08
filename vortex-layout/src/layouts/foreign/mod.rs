@@ -152,6 +152,11 @@ impl DynLayout for ForeignLayout {
         Ok(self.children.get(slot).cloned())
     }
 
+    fn dyn_materialized_slot(&self, slot: usize) -> Option<LayoutRef> {
+        // Foreign children are owned in memory, so every present child is materialized.
+        self.children.get(slot).cloned()
+    }
+
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         (slot < self.children.len()).then(|| LayoutChildType::Auxiliary(format!("[{slot}]").into()))
     }
