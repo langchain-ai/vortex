@@ -3,14 +3,14 @@
 # dependencies = [
 #   "numpy",
 #   "pandas",
-#   "tabulate",
-#   "orjson"
+#   "tabulate"
 # ]
 # ///
 
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+import json
 import math
 import os
 import re
@@ -21,7 +21,6 @@ from io import StringIO
 from typing import Any
 
 import numpy as np
-import orjson
 import pandas as pd
 
 # Analysis overview:
@@ -211,7 +210,7 @@ def read_jsonl_rows_for_commit(path: str, commit_id: str) -> pd.DataFrame:
         for line in lines:
             if '"commit_id"' not in line or f'"{commit_id}"' not in line:
                 continue
-            record = orjson.loads(line)
+            record = json.loads(line)
             if record.get("commit_id") != commit_id:
                 continue
 
@@ -282,7 +281,7 @@ def read_latest_baseline_rows(
         for line in lines:
             if '"name"' not in line or '"commit_id"' not in line:
                 continue
-            record = orjson.loads(line)
+            record = json.loads(line)
             if benchmark_identity(record) in pr_identities:
                 commit_id = record.get("commit_id")
                 if commit_id is not None and commit_id in reachable_commit_ids:
