@@ -974,6 +974,40 @@ mod test {
         Ok(())
     }
 
+    fn keep_row_five(row: u64) -> bool {
+        row == 5
+    }
+
+    /// A filtered split constructs its projection only after its filter has selected rows, so
+    /// splits the filter rejects never register projection I/O. Covers the eager (no limit) and
+    /// lazy (limit) scan paths.
+    #[rstest]
+    #[case::no_limit(None)]
+    #[case::limit(Some(10))]
+    fn filtered_scan_projects_only_selected_splits(#[case] limit: Option<u64>) -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let projection_calls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(
+            TestLayoutReader::new(8)
+                .with_split_size(2)
+                .with_keep_row(keep_row_five)
+                .with_projection_calls(Arc::clone(&projection_calls)),
+        );
+        let filter = root().bind(reader.dtype())?;
+
+        let stream = ScanBuilder::new(session, reader)
+            .with_filter(filter)
+            .with_some_limit(limit)
+            .into_stream()?;
+        let values = collect_scan_values(runtime.block_on_stream(stream))?;
+        drain_runtime(&runtime);
+
+        assert_eq!(values, [5]);
+        assert_eq!(projection_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
     /// An ordered filtered limit takes rows in split order, so it returns the earliest matching
     /// rows even when later splits finish first.
     #[test]

@@ -4,6 +4,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use parking_lot::Mutex;
@@ -52,7 +54,8 @@ pub static SCAN_SESSION: LazyLock<VortexSession> = LazyLock::new(new_session);
 /// `split_size` controls the split layout (`None` is a single split), `keep_row` filters rows, and
 /// the `fail_*` flags inject filter/projection errors. Every projection records its mask's
 /// true-count into `projection_masks`, letting tests assert that a limit is applied before
-/// projection, and every filter evaluation records its expression into `filter_exprs`.
+/// projection, `projection_calls` counts projections when they are constructed (before they are
+/// polled), and every filter evaluation records its expression into `filter_exprs`.
 #[derive(Debug)]
 pub struct TestLayoutReader {
     name: Arc<str>,
@@ -65,6 +68,7 @@ pub struct TestLayoutReader {
     fail_first_projection: bool,
     fail_projection: bool,
     projection_masks: Option<Arc<Mutex<Vec<usize>>>>,
+    projection_calls: Option<Arc<AtomicUsize>>,
     filter_exprs: Option<Arc<Mutex<Vec<BoundExpression>>>>,
 }
 
@@ -81,6 +85,7 @@ impl TestLayoutReader {
             fail_first_projection: false,
             fail_projection: false,
             projection_masks: None,
+            projection_calls: None,
             filter_exprs: None,
         }
     }
@@ -108,6 +113,11 @@ impl TestLayoutReader {
 
     pub fn with_projection_masks(mut self, projection_masks: Arc<Mutex<Vec<usize>>>) -> Self {
         self.projection_masks = Some(projection_masks);
+        self
+    }
+
+    pub fn with_projection_calls(mut self, projection_calls: Arc<AtomicUsize>) -> Self {
+        self.projection_calls = Some(projection_calls);
         self
     }
 
@@ -209,6 +219,9 @@ impl LayoutReader for TestLayoutReader {
         _expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
+        if let Some(projection_calls) = &self.projection_calls {
+            projection_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let row_range = row_range.clone();
         let base = self.base;
         let projection_masks = self.projection_masks.clone();
