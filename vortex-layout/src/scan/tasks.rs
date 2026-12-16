@@ -39,10 +39,13 @@ pub(crate) type SplitFuture = BoxFuture<'static, VortexResult<Option<ArrayRef>>>
 /// yielding the projected array (or `None` when the split selects no rows).
 ///
 /// With a filter, the projection is constructed only once the filter has selected rows.
-/// Constructing it registers its segment requests with the file's segment source, and a file
-/// segment source coalesces registered requests into the reads of nearby polled ones even if
-/// they are never polled themselves. A projection built ahead of a filter that rejects the split
-/// is therefore still read, and for a selective filter those reads are most of the scan's I/O.
+/// Constructing a projection registers its segment requests with the segment source without
+/// reading them. `FileSegmentSource` (vortex-file) reads only the requests that are polled, but it
+/// coalesces nearby registered requests into those reads, so a projection built before its filter
+/// rejects the split is still fetched; for a selective filter that is most of the scan's I/O.
+/// The cost is that a matching split's projection is read after its filter rather than in the
+/// same coalesced read, and that a filtered column which is also projected is requested again,
+/// which only a segment cache serves without a second read.
 pub(crate) fn split_exec(ctx: &Arc<TaskContext>, read_mask: RowMask) -> VortexResult<SplitFuture> {
     let row_range = read_mask.row_range();
     let row_mask = read_mask.mask().clone();
@@ -77,9 +80,9 @@ pub(crate) fn split_projection(
 
 /// Build the filtered mask for a split.
 ///
-/// The pruning and filter evaluations are constructed OUTSIDE the returned future on purpose:
-/// registering these row ranges eagerly is a hint to the IO system that we want to start
-/// prefetching the IO for this split.
+/// The pruning and filter evaluations are constructed inside the returned future, so a split
+/// registers no I/O until it is first polled, and each conjunct's I/O is registered only after
+/// the previous conjunct has run.
 fn build_filter_mask(
     reader: &LayoutReaderRef,
     filter: &Arc<FilterExpr>,
