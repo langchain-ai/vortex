@@ -37,7 +37,13 @@ pub(crate) type SplitFuture = BoxFuture<'static, VortexResult<Option<ArrayRef>>>
 ///
 /// This mask is then provided to the reader to perform a filtered projection over the split data,
 /// yielding the projected array (or `None` when the split selects no rows).
-pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<SplitFuture> {
+///
+/// With a filter, the projection is constructed only once the filter has selected rows.
+/// Constructing it registers its segment requests with the file's segment source, and a file
+/// segment source coalesces registered requests into the reads of nearby polled ones even if
+/// they are never polled themselves. A projection built ahead of a filter that rejects the split
+/// is therefore still read, and for a selective filter those reads are most of the scan's I/O.
+pub(crate) fn split_exec(ctx: &Arc<TaskContext>, read_mask: RowMask) -> VortexResult<SplitFuture> {
     let row_range = read_mask.row_range();
     let row_mask = read_mask.mask().clone();
 
@@ -46,15 +52,10 @@ pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<
     };
     let filter_mask = build_filter_mask(&ctx.reader, filter, &row_range, row_mask);
 
-    // Construct the projection before the filter has run so the reader can prefetch its I/O.
-    let projection =
-        ctx.reader
-            .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
+    let ctx = Arc::clone(ctx);
     Ok(async move {
-        if filter_mask.await?.all_false() {
-            return Ok(None);
-        }
-        projection.await.map(Some)
+        let mask = filter_mask.await?;
+        split_projection(&ctx, &row_range, mask)?.await
     }
     .boxed())
 }
