@@ -292,8 +292,10 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 buffer(mapped, ordered, concurrency)
             }
             limit => {
-                // Build eagerly to register I/O up front. Without a filter, selected row counts
-                // are exact, so a limit can also be reserved here in split order.
+                // Build eagerly to register I/O up front; an unlimited filtered split registers
+                // its projection along with its filter's I/O (see `split_exec`). Without a
+                // filter, selected row counts are exact, so a limit can also be reserved here in
+                // split order.
                 let mut tasks = Vec::new();
                 for row_mask in self.split_masks(row_range) {
                     let task = if let Some(limit) = &limit {

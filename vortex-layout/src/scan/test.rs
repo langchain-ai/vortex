@@ -54,8 +54,9 @@ pub static SCAN_SESSION: LazyLock<VortexSession> = LazyLock::new(new_session);
 /// `split_size` controls the split layout (`None` is a single split), `keep_row` filters rows, and
 /// the `fail_*` flags inject filter/projection errors. Every projection records its mask's
 /// true-count into `projection_masks`, letting tests assert that a limit is applied before
-/// projection, `projection_calls` counts projections when they are constructed (before they are
-/// polled), and every filter evaluation records its expression into `filter_exprs`.
+/// projection, and every filter evaluation records its expression into `filter_exprs`.
+/// `projection_calls` counts projections when they are constructed, before they are polled, so
+/// tests can see projection I/O that was registered but never read.
 #[derive(Debug)]
 pub struct TestLayoutReader {
     name: Arc<str>,

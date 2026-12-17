@@ -40,9 +40,12 @@ pub(crate) type SplitFuture = BoxFuture<'static, VortexResult<Option<ArrayRef>>>
 ///
 /// The projection is constructed before the filter has run, with the filter's mask future, so
 /// its segment requests are registered up front and `FileSegmentSource` (vortex-file) can
-/// coalesce them with the filter's requests into the same reads. A scan without a row limit reads
-/// every split its filter selects, so that saves read round-trips without fetching more; scans
-/// with a limit use [`split_exec_after_filter`] instead.
+/// coalesce them with the filter's requests into the same reads. This can fetch projection bytes
+/// for splits the filter then rejects, but a split that matches reads its projection without a
+/// second round-trip and without re-reading bytes the filter's reads already fetched. Scans
+/// without a row limit read every matching split, so for dense filters this is the cheaper
+/// choice. Scans with a limit stop early and mostly run splits that match nothing, so they use
+/// [`split_exec_after_filter`] instead.
 pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<SplitFuture> {
     let row_range = read_mask.row_range();
     let row_mask = read_mask.mask().clone();
@@ -66,6 +69,7 @@ pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<
 }
 
 /// Like [`split_exec`], but constructs the projection only once the filter has selected rows.
+/// Without a filter this is [`split_projection`], as in [`split_exec`].
 ///
 /// For scans with a row limit, which stop once they have their first matching rows: with a
 /// selective filter, most splits they run select nothing. Constructing a projection registers its
@@ -76,7 +80,8 @@ pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<
 /// Deferring has a cost, which is why scans without a limit don't: a split that does match reads
 /// its projection in a second round-trip, and re-reads any bytes the filter's coalesced reads
 /// already fetched and dropped. For a scan that reads every matching split of a dense filter, that
-/// costs more bytes than it saves.
+/// costs more bytes than it saves. A scan with a limit pays it too when its filter is dense, but
+/// reads only the few splits it needs before the limit is met.
 pub(crate) fn split_exec_after_filter(
     ctx: &Arc<TaskContext>,
     read_mask: RowMask,
