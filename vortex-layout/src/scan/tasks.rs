@@ -38,15 +38,49 @@ pub(crate) type SplitFuture = BoxFuture<'static, VortexResult<Option<ArrayRef>>>
 /// This mask is then provided to the reader to perform a filtered projection over the split data,
 /// yielding the projected array (or `None` when the split selects no rows).
 ///
-/// With a filter, the projection is constructed only once the filter has selected rows.
-/// Constructing a projection registers its segment requests with the segment source without
-/// reading them. `FileSegmentSource` (vortex-file) reads only the requests that are polled, but it
-/// coalesces nearby registered requests into those reads, so a projection built before its filter
-/// rejects the split is still fetched; for a selective filter that is most of the scan's I/O.
-/// The cost is that a matching split's projection is read after its filter rather than in the
-/// same coalesced read, and that a filtered column which is also projected is requested again,
-/// which only a segment cache serves without a second read.
-pub(crate) fn split_exec(ctx: &Arc<TaskContext>, read_mask: RowMask) -> VortexResult<SplitFuture> {
+/// The projection is constructed before the filter has run, with the filter's mask future, so
+/// its segment requests are registered up front and `FileSegmentSource` (vortex-file) can
+/// coalesce them with the filter's requests into the same reads. A scan without a row limit reads
+/// every split its filter selects, so that saves read round-trips without fetching more; scans
+/// with a limit use [`split_exec_after_filter`] instead.
+pub(crate) fn split_exec(ctx: &TaskContext, read_mask: RowMask) -> VortexResult<SplitFuture> {
+    let row_range = read_mask.row_range();
+    let row_mask = read_mask.mask().clone();
+
+    let Some(filter) = ctx.filter.as_ref() else {
+        return split_projection(ctx, &row_range, row_mask);
+    };
+    let filter_mask = build_filter_mask(&ctx.reader, filter, &row_range, row_mask);
+
+    // Construct the projection before the filter has run so the reader can prefetch its I/O.
+    let projection =
+        ctx.reader
+            .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
+    Ok(async move {
+        if filter_mask.await?.all_false() {
+            return Ok(None);
+        }
+        projection.await.map(Some)
+    }
+    .boxed())
+}
+
+/// Like [`split_exec`], but constructs the projection only once the filter has selected rows.
+///
+/// For scans with a row limit, which stop once they have their first matching rows: with a
+/// selective filter, most splits they run select nothing. Constructing a projection registers its
+/// segment requests without reading them, but `FileSegmentSource` coalesces registered requests
+/// near the ones being read into the same reads, so a projection registered up front is fetched
+/// even when its filter then rejects the split.
+///
+/// Deferring has a cost, which is why scans without a limit don't: a split that does match reads
+/// its projection in a second round-trip, and re-reads any bytes the filter's coalesced reads
+/// already fetched and dropped. For a scan that reads every matching split of a dense filter, that
+/// costs more bytes than it saves.
+pub(crate) fn split_exec_after_filter(
+    ctx: &Arc<TaskContext>,
+    read_mask: RowMask,
+) -> VortexResult<SplitFuture> {
     let row_range = read_mask.row_range();
     let row_mask = read_mask.mask().clone();
 

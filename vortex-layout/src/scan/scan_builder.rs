@@ -978,13 +978,17 @@ mod test {
         row == 5
     }
 
-    /// A filtered split constructs its projection only after its filter has selected rows, so
-    /// splits the filter rejects never register projection I/O. Covers the eager (no limit) and
-    /// lazy (limit) scan paths.
+    /// A filtered scan with a limit constructs a split's projection only after its filter has
+    /// selected rows, so splits the filter rejects never register projection I/O. Without a
+    /// limit, every split registers its projection up front so its I/O coalesces with the
+    /// filter's.
     #[rstest]
-    #[case::no_limit(None)]
-    #[case::limit(Some(10))]
-    fn filtered_scan_projects_only_selected_splits(#[case] limit: Option<u64>) -> VortexResult<()> {
+    #[case::no_limit(None, 4)]
+    #[case::limit(Some(10), 1)]
+    fn filtered_scan_projection_registration(
+        #[case] limit: Option<u64>,
+        #[case] expected_projections: usize,
+    ) -> VortexResult<()> {
         let runtime = SingleThreadRuntime::default();
         let session = session_with_handle(runtime.handle());
         let projection_calls = Arc::new(AtomicUsize::new(0));
@@ -1004,7 +1008,10 @@ mod test {
         drain_runtime(&runtime);
 
         assert_eq!(values, [5]);
-        assert_eq!(projection_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            projection_calls.load(Ordering::Relaxed),
+            expected_projections
+        );
         Ok(())
     }
 

@@ -43,6 +43,7 @@ use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
 use crate::scan::tasks::split_exec;
+use crate::scan::tasks::split_exec_after_filter;
 use crate::scan::tasks::split_projection;
 
 /// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
@@ -251,8 +252,10 @@ impl<A: 'static + Send> RepeatedScan<A> {
             // With a filter, a split's output row count is unknown until its filter has run.
             // Splits therefore filter and project ahead of the consumer, and the rows they
             // return are taken from the limit as they are emitted, discarding the excess. Split
-            // tasks are built lazily so that no new splits start once the budget is spent. The
-            // map function needs the trimmed arrays, so it runs in a second stage of CPU tasks.
+            // tasks are built lazily so that no new splits start once the budget is spent, and
+            // each builds its projection only after its filter selects rows (see
+            // `split_exec_after_filter`). The map function needs the trimmed arrays, so it runs
+            // in a second stage of CPU tasks.
             Some(limit) if ctx.filter.is_some() => {
                 let gate = limit.clone();
                 let selection = self.selection.clone();
@@ -269,7 +272,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                                     if row_mask.mask().all_false() {
                                         return Ok(None);
                                     }
-                                    split_exec(&ctx, row_mask).map(Some)
+                                    split_exec_after_filter(&ctx, row_mask).map(Some)
                                 })
                                 .await?;
                             match task {
@@ -289,11 +292,8 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 buffer(mapped, ordered, concurrency)
             }
             limit => {
-                // Build eagerly so that a scan without a filter registers every split's
-                // projection I/O up front. A filtered split registers its filter I/O when first
-                // polled, and its projection only once the filter selects rows (see
-                // `split_exec`). Without a filter, selected row counts are exact, so a limit can
-                // also be reserved here in split order.
+                // Build eagerly to register I/O up front. Without a filter, selected row counts
+                // are exact, so a limit can also be reserved here in split order.
                 let mut tasks = Vec::new();
                 for row_mask in self.split_masks(row_range) {
                     let task = if let Some(limit) = &limit {
